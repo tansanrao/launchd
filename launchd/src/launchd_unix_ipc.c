@@ -168,8 +168,14 @@ ipc_server_init(void)
 	sockpath = strdup(sun.sun_path);
 	ipc_self = getpid();
 	atexit(ipc_clean_up);
+#if defined(XNU_ON_PI)
+	runtime_syslog(LOG_NOTICE, "Unix IPC listening at %s", sockpath);
+#endif
 
 out_bad:
+#if defined(XNU_ON_PI)
+	if (!ipc_inited) runtime_syslog(LOG_ERR, "Unix IPC initialization failed: %s", strerror(errno));
+#endif
 	if (!ipc_inited && fd != -1) {
 		launchd_assumes(runtime_close(fd) == 0);
 	}

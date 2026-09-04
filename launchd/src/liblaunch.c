@@ -200,8 +200,12 @@ launch_client_init(void)
 
 		if ((lfd = _fd(socket(AF_UNIX, SOCK_STREAM, 0))) == -1)
 			goto out_bad;
-		if (-1 == connect(lfd, (struct sockaddr *)&sun, sizeof(sun)))
+		if (-1 == connect(lfd, (struct sockaddr *)&sun, sizeof(sun))) {
+#if defined(XNU_ON_PI)
+			fprintf(stderr, "liblaunch: connect(%s): %s\n", sun.sun_path, strerror(errno));
+#endif
 			goto out_bad;
+		}
 	}
 	if (!(_lc->l = launchd_fdopen(lfd)))
 		goto out_bad;
@@ -210,6 +214,9 @@ launch_client_init(void)
 
 	return;
 out_bad:
+#if defined(XNU_ON_PI)
+	perror("liblaunch: initialize client");
+#endif
 	if (_lc->l)
 		launchd_close(_lc->l, close);
 	else if (lfd != -1)

@@ -20,7 +20,7 @@
  * @APPLE_APACHE_LICENSE_HEADER_END@
  */
 
-#include <servers/bootstrap.h>
+#include "bootstrap.h"
 #include <sys/types.h>
 
 __BEGIN_DECLS

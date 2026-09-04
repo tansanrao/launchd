@@ -29,6 +29,7 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <unistd.h>
 #include <syslog.h>
 #include <pthread.h>
@@ -79,7 +80,17 @@ out:
 vproc_err_t
 _vproc_post_fork_ping(void)
 {
-	return vproc_mig_post_fork_ping(bootstrap_port, mach_task_self()) == 0 ? NULL : _vproc_post_fork_ping;
+	kern_return_t kr = vproc_mig_post_fork_ping(bootstrap_port, mach_task_self());
+#if defined(XNU_ON_PI)
+	if (kr != KERN_SUCCESS) {
+		int fd = open("/dev/console", O_WRONLY | O_NOCTTY | O_CLOEXEC);
+		if (fd >= 0) {
+			dprintf(fd, "launchd: post-fork ping failed: 0x%x (bootstrap 0x%x)\n", kr, bootstrap_port);
+			close(fd);
+		}
+	}
+#endif
+	return kr == KERN_SUCCESS ? NULL : _vproc_post_fork_ping;
 }
 
 static void

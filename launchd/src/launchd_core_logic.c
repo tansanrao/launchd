@@ -352,6 +352,7 @@ struct job_s {
 	char *workingdir;
 	char *username;
 	char *groupname;
+	char *stdinpath;
 	char *stdoutpath;
 	char *stderrpath;
 	char *alt_exc_handler;
@@ -605,6 +606,9 @@ job_export(job_t j)
 	}
 	if (j->prog && (tmp = launch_data_new_string(j->prog))) {
 		launch_data_dict_insert(r, tmp, LAUNCH_JOBKEY_PROGRAM);
+	}
+	if (j->stdinpath && (tmp = launch_data_new_string(j->stdinpath))) {
+		launch_data_dict_insert(r, tmp, LAUNCH_JOBKEY_STANDARDINPATH);
 	}
 	if (j->stdoutpath && (tmp = launch_data_new_string(j->stdoutpath))) {
 		launch_data_dict_insert(r, tmp, LAUNCH_JOBKEY_STANDARDOUTPATH);
@@ -885,6 +889,9 @@ job_remove(job_t j)
 	}
 	if (j->groupname) {
 		free(j->groupname);
+	}
+	if (j->stdinpath) {
+		free(j->stdinpath);
 	}
 	if (j->stdoutpath) {
 		free(j->stdoutpath);
@@ -1488,7 +1495,9 @@ job_import_string(job_t j, const char *key, const char *value)
 		break;
 	case 's':
 	case 'S':
-		if (strcasecmp(key, LAUNCH_JOBKEY_STANDARDOUTPATH) == 0) {
+		if (strcasecmp(key, LAUNCH_JOBKEY_STANDARDINPATH) == 0) {
+			where2put = &j->stdinpath;
+		} else if (strcasecmp(key, LAUNCH_JOBKEY_STANDARDOUTPATH) == 0) {
 			where2put = &j->stdoutpath;
 		} else if (strcasecmp(key, LAUNCH_JOBKEY_STANDARDERRORPATH) == 0) {
 			where2put = &j->stderrpath;
@@ -2932,7 +2941,7 @@ out:
 	free(kp);
 }
 
-#if !TARGET_OS_EMBEDDED
+#if !TARGET_OS_EMBEDDED && !defined(XNU_ON_PI)
 void
 job_enable_audit_for_user(job_t j, uid_t u, char *name)
 {
@@ -3033,7 +3042,7 @@ job_postfork_become_user(job_t j)
 		desired_gid = gre->gr_gid;
 	}
 
-#if !TARGET_OS_EMBEDDED
+#if !TARGET_OS_EMBEDDED && !defined(XNU_ON_PI)
 	job_enable_audit_for_user(j, desired_uid, loginname);
 #endif
 
@@ -3123,6 +3132,7 @@ job_setup_attributes(job_t j)
 		umask(j->mask);
 	}
 
+	job_setup_fd(j, STDIN_FILENO, j->stdinpath, O_RDONLY);
 	job_setup_fd(j, STDOUT_FILENO, j->stdoutpath, O_WRONLY|O_APPEND|O_CREAT);
 	job_setup_fd(j, STDERR_FILENO, j->stderrpath, O_WRONLY|O_APPEND|O_CREAT);
 
@@ -3141,6 +3151,12 @@ job_setup_attributes(job_t j)
 		job_assumes(j, setpgid(0, 0) != -1);
 	} else {
 		job_assumes(j, setsid() != -1);
+#if defined(XNU_ON_PI)
+		if (j->stdinpath && isatty(STDIN_FILENO)) {
+			if (ioctl(STDIN_FILENO, TIOCSCTTY, 0) == -1 || tcsetpgrp(STDIN_FILENO, getpgrp()) == -1)
+				_exit(EXIT_FAILURE);
+		}
+#endif
 	}
 }
 
@@ -3154,12 +3170,12 @@ job_setup_fd(job_t j, int target_fd, const char *path, int flags)
 	}
 
 	if ((fd = open(path, flags|O_NOCTTY, DEFFILEMODE)) == -1) {
-		job_log_error(j, LOG_WARNING, "open(\"%s\", ...)", path);
-		return;
+		job_log_error(j, LOG_ERR, "open(\"%s\", ...)", path);
+		_exit(EXIT_FAILURE);
 	}
 
-	job_assumes(j, dup2(fd, target_fd) != -1);
-	job_assumes(j, runtime_close(fd) == 0);
+	if (dup2(fd, target_fd) == -1) _exit(EXIT_FAILURE);
+	if (fd != target_fd) job_assumes(j, runtime_close(fd) == 0);
 }
 
 int
@@ -3322,13 +3338,13 @@ job_logv(job_t j, int pri, int err, const char *msg, va_list ap)
 	}
 
 	if (j->debug) {
-		oldmask = setlogmask(LOG_UPTO(LOG_DEBUG));
+		oldmask = runtime_setlogmask(LOG_UPTO(LOG_DEBUG));
 	}
 
 	runtime_vsyslog(&attr, newmsg, ap);
 
 	if (j->debug) {
-		setlogmask(oldmask);
+		runtime_setlogmask(oldmask);
 	}
 }
 
@@ -4211,6 +4227,8 @@ job_setup_exception_port(job_t j, task_t target_task)
 	f = PPC_THREAD_STATE64;
 #elif defined(__i386__) || defined(__x86_64__)
 	f = x86_THREAD_STATE;
+#elif defined(__arm64__)
+	f = ARM_THREAD_STATE64;
 #elif defined(__arm__)
 	f = ARM_THREAD_STATE;
 #else
@@ -4599,6 +4617,12 @@ jobmgr_init_session(jobmgr_t jm, const char *session_type, bool sflag)
 
 	snprintf(thelabel, sizeof(thelabel), "com.apple.launchctl.%s", session_type);
 	bootstrapper = job_new(jm, thelabel, NULL, bootstrap_tool);
+#if defined(XNU_ON_PI)
+	if (bootstrapper) {
+		job_import_string(bootstrapper, LAUNCH_JOBKEY_STANDARDOUTPATH, "/dev/console");
+		job_import_string(bootstrapper, LAUNCH_JOBKEY_STANDARDERRORPATH, "/dev/console");
+	}
+#endif
 	if (jobmgr_assumes(jm, bootstrapper != NULL) && (jm->parentmgr || getuid())) {
 		char buf[100];
 
@@ -5666,9 +5690,11 @@ job_mig_post_fork_ping(job_t j, task_t child_task)
 
 				desired_log_level = LOG_WARNING;
 
+#ifdef TASK_SEATBELT_PORT
 				if (ms->special_port_num == TASK_SEATBELT_PORT) {
 					desired_log_level = LOG_DEBUG;
 				}
+#endif
 			}
 
 			job_log(j, desired_log_level, "Could not setup Mach task special port %u: %s", ms->special_port_num, mach_error_string(errno));

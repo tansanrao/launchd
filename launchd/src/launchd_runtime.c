@@ -57,6 +57,7 @@ static const char *const __rcs_file_version__ = "$Revision: 23748 $";
 #include <syslog.h>
 #include <signal.h>
 #include <dlfcn.h>
+#include <stddef.h>
 
 #include "launchd_internalServer.h"
 #include "launchd_internal.h"
@@ -223,21 +224,29 @@ proc_flags_to_C_names(unsigned int flags)
 		else FLAGIF(P_SYSTEM)
 		else FLAGIF(P_TIMEOUT)
 		else FLAGIF(P_TRACED)
+#ifdef P_RESV3
 		else FLAGIF(P_RESV3)
+#endif
 		else FLAGIF(P_WEXIT)
 		else FLAGIF(P_EXEC)
 		else FLAGIF(P_OWEUPC)
 		else FLAGIF(P_AFFINITY)
 		else FLAGIF(P_TRANSLATED)
+#ifdef P_RESV5
 		else FLAGIF(P_RESV5)
+#endif
 		else FLAGIF(P_CHECKOPENEVT)
 		else FLAGIF(P_DEPENDENCY_CAPABLE)
 		else FLAGIF(P_REBOOT)
+#ifdef P_TBE
 		else FLAGIF(P_TBE)
+#endif
 		else FLAGIF(P_RESV7)
 		else FLAGIF(P_THCWD)
 		else FLAGIF(P_RESV9)
+#ifdef P_RESV10
 		else FLAGIF(P_RESV10)
+#endif
 		else FLAGIF(P_RESV11)
 		else FLAGIF(P_NOSHLIB)
 		else FLAGIF(P_FORCEQUOTA)
@@ -945,13 +954,10 @@ void
 record_caller_creds(mach_msg_header_t *mh)
 {
 	mach_msg_max_trailer_t *tp;
-	size_t trailer_size;
-
 	tp = (mach_msg_max_trailer_t *)((vm_offset_t)mh + round_msg(mh->msgh_size));
 
-	trailer_size = tp->msgh_trailer_size - (mach_msg_size_t)(sizeof(mach_msg_trailer_type_t) - sizeof(mach_msg_trailer_size_t));
-
-	if (trailer_size < (mach_msg_size_t)sizeof(audit_token_t)) {
+	if (tp->msgh_trailer_type != MACH_MSG_TRAILER_FORMAT_0 ||
+	    tp->msgh_trailer_size < offsetof(mach_msg_max_trailer_t, msgh_audit) + sizeof(audit_token_t)) {
 		au_tok = NULL;
 		return;
 	}
@@ -966,9 +972,19 @@ runtime_get_caller_creds(struct ldcred *ldc)
 		return false;
 	}
 
+#if defined(XNU_ON_PI)
+	/* XNU's audit_token_t layout (osfmk/kern/task.c). */
+	ldc->euid = au_tok->val[1];
+	ldc->egid = au_tok->val[2];
+	ldc->uid = au_tok->val[3];
+	ldc->gid = au_tok->val[4];
+	ldc->pid = au_tok->val[5];
+	ldc->asid = au_tok->val[6];
+#else
 	audit_token_to_au32(*au_tok, /* audit UID */ NULL, &ldc->euid,
 			&ldc->egid, &ldc->uid, &ldc->gid, &ldc->pid,
 			&ldc->asid, /* au_tid_t */ NULL);
+#endif
 
 	return true;
 }
@@ -1140,9 +1156,9 @@ static int internal_mask_pri = LOG_UPTO(LOG_NOTICE);
 int
 runtime_setlogmask(int maskpri)
 {
-	internal_mask_pri = maskpri;
-
-	return internal_mask_pri;
+	int previous = internal_mask_pri;
+	if (maskpri) internal_mask_pri = maskpri;
+	return previous;
 }
 
 void
@@ -1174,6 +1190,19 @@ runtime_vsyslog(struct runtime_syslog_attr *attr, const char *message, va_list a
 	int saved_errno = errno;
 	char newmsg[10000];
 	size_t i, j;
+
+#if defined(XNU_ON_PI)
+	/* There is no syslog drain daemon on the standalone root. */
+	if (attr->priority == LOG_APPLEONLY || !(LOG_MASK(attr->priority) & internal_mask_pri)) return;
+	int console = open("/dev/console", O_WRONLY | O_NOCTTY | O_CLOEXEC);
+	if (console >= 0) {
+		vsnprintf(newmsg, sizeof(newmsg), message, args);
+		dprintf(console, "%s[%d]: %s\n", attr->about_name, attr->about_pid, newmsg);
+		close(console);
+	}
+	errno = saved_errno;
+	return;
+#endif
 
 	if (!(LOG_MASK(attr->priority) & internal_mask_pri)) {
 		goto out;

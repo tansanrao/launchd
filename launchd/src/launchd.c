@@ -175,6 +175,7 @@ main(int argc, char *const *argv)
 	jobmgr_init(sflag);
 
 	launchd_runtime_init2();
+	runtime_syslog(LOG_NOTICE, "launchd PID %d: bootstrap and job supervisor ready", getpid());
 
 	launchd_runtime();
 }
@@ -249,7 +250,9 @@ pid1_magic_init(void)
 	launchd_assumes(setsid() != -1);
 	launchd_assumes(chdir("/") != -1);
 	launchd_assumes(setlogin("root") != -1);
+#if !defined(XNU_ON_PI)
 	launchd_assumes(mount("fdesc", "/dev", MNT_UNION, NULL) != -1);
+#endif
 }
 
 
